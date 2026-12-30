@@ -308,12 +308,12 @@ def prepare_options(html, options):
 	if not options.get("margin-left"):
 		options["margin-left"] = "15mm"
 
+	html = inline_local_assets(html)
 	html, html_options = read_options_from_html(html)
 	options.update(html_options or {})
 
 	# cookies
 	options.update(get_cookie_options())
-	html = inline_private_images(html)
 
 	# page size
 	pdf_page_size = (
@@ -420,28 +420,73 @@ def get_print_format_styles(soup: "BeautifulSoup") -> list["cssutils.css.Propert
 	return valid_styles
 
 
-def inline_private_images(html) -> str:
+def inline_local_assets(html) -> str:
+	"""Inline local stylesheet links and File-backed images before PDF rendering."""
 	from bs4 import BeautifulSoup
 
 	soup = BeautifulSoup(html, "html.parser")
+	assets_dir = os.path.realpath(os.path.join(frappe.local.sites_path, "assets"))
+	site_origin = _origin(get_url())
+
+	for link in soup.find_all("link"):
+		href = link.get("href") or ""
+		if "stylesheet" not in (link.get("rel") or []):
+			continue
+		path = _local_path(href, site_origin)
+		if not path or not path.startswith("/assets/"):
+			continue
+		local = os.path.realpath(os.path.join(frappe.local.sites_path, path.lstrip("/")))
+		if not local.startswith(assets_dir + os.sep) or not os.path.isfile(local):
+			continue
+		with open(local, encoding="utf-8") as handle:
+			style = soup.new_tag("style")
+			style.string = handle.read()
+		link.replace_with(style)
+
 	for img in soup.find_all("img"):
-		if b64 := _get_base64_image(img["src"]):
-			img["src"] = b64
+		src = img.get("src") or ""
+		if src and not src.startswith("data:"):
+			if b64 := _get_base64_image(src):
+				img["src"] = b64
 	return str(soup)
+
+
+def _origin(url):
+	try:
+		parsed = urlparse(url)
+		port = parsed.port
+	except ValueError:
+		return
+	if parsed.scheme not in ("http", "https") or not parsed.hostname:
+		return
+	default_port = 80 if parsed.scheme == "http" else 443
+	return parsed.scheme, parsed.hostname.lower(), default_port if port is None else port
+
+
+def _local_path(url, site_origin):
+	try:
+		parsed = urlparse(url)
+	except ValueError:
+		return
+	if parsed.scheme or parsed.netloc:
+		if site_origin is None or _origin(url) != site_origin:
+			return
+	return unquote(parsed.path)
 
 
 def _get_base64_image(src):
 	"""Return base64 version of image if user has permission to view it"""
 	try:
-		parsed_url = urlparse(src)
-		path = unquote(parsed_url.path)
-		query = parse_qs(parsed_url.query)
+		path = _local_path(src, _origin(get_url()))
+		if not path or not (path.startswith("/files/") or path.startswith("/private/files/")):
+			return
 		mime_type = mimetypes.guess_type(path)[0]
 		if mime_type is None or not mime_type.startswith("image/"):
 			return
+		query = parse_qs(urlparse(src).query)
 		filename = (query.get("fid") and query["fid"][0]) or None
 		file = find_file_by_url(path, name=filename)
-		if not file or not file.is_private:
+		if not file:
 			return
 
 		b64_encoded_image = base64.b64encode(file.get_content()).decode()

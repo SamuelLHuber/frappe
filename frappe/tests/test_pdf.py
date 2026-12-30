@@ -149,6 +149,43 @@ class TestPdf(IntegrationTestCase):
 		_, options = pdfgen.read_options_from_html(html)
 		self.assertTrue(options)
 
+	def test_inline_local_assets(self):
+		from urllib.parse import urlparse
+
+		from frappe.utils.jinja_globals import bundled_asset
+
+		css_path = bundled_asset("print.bundle.css")
+		html = f'<link rel="stylesheet" href="{css_path}"><p>Test</p>'
+		output = pdfgen.inline_local_assets(html)
+		self.assertIn("<style>", output)
+		self.assertNotIn("<link", output)
+
+		external = (
+			'<link rel="stylesheet" href="https://example.com/assets/print.css">'
+			'<img src="https://example.com/files/logo.png">'
+		)
+		output = pdfgen.inline_local_assets(external)
+		self.assertIn('href="https://example.com/assets/print.css"', output)
+		self.assertIn('src="https://example.com/files/logo.png"', output)
+
+		site_url = pdfgen.get_url()
+		site = urlparse(site_url)
+		other_scheme = "http" if site.scheme == "https" else "https"
+		self.assertIsNone(
+			pdfgen._local_path(
+				f"{other_scheme}://{site.hostname}/assets/print.css",
+				pdfgen._origin(site_url),
+			)
+		)
+		self.assertIsNone(
+			pdfgen._local_path(
+				f"{site.scheme}://{site.hostname}:0/assets/print.css",
+				pdfgen._origin(site_url),
+			)
+		)
+		self.assertIsNone(pdfgen._local_path("http://[::1/assets/print.css", pdfgen._origin(site_url)))
+		self.assertIsNone(pdfgen._origin("https://example.com:bad"))
+
 	def test_pdf_encryption(self):
 		password = "qwe"
 		pdf = pdfgen.get_pdf(self.html, options={"password": password})
